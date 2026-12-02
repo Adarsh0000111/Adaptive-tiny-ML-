@@ -51,11 +51,11 @@ class USBReplayService:
             "last_run": self._last_run,
         }
 
-    def replay(self, port: str | None, count: int, sample_start: int, inference_service, *, include_latency_samples: bool = False) -> dict[str, Any]:
+    def replay(self, port: str | None, count: int, sample_start: int, inference_service, *, include_latency_samples: bool = False, sample_indices: list[int] | None = None) -> dict[str, Any]:
         if not self._lock.acquire(blocking=False):
             raise RuntimeError("A USB inference/replay session is already running")
         try:
-            return self._replay_locked(port, count, sample_start, inference_service, include_latency_samples)
+            return self._replay_locked(port, count, sample_start, inference_service, include_latency_samples, sample_indices=sample_indices)
         finally:
             self._lock.release()
 
@@ -70,7 +70,7 @@ class USBReplayService:
     def live_session(self, port: str | None, inference_service):
         return USBLiveSession(self, port, inference_service)
 
-    def _replay_locked(self, port: str | None, count: int, sample_start: int, inference_service, include_latency_samples: bool, raw_rows: list[dict] | None = None) -> dict[str, Any]:
+    def _replay_locked(self, port: str | None, count: int, sample_start: int, inference_service, include_latency_samples: bool, raw_rows: list[dict] | None = None, sample_indices: list[int] | None = None) -> dict[str, Any]:
         ports = enumerate_ports()
         chosen = port or next((p["port"] for p in ports if p["likely_usb_serial_adapter"]), None)
         if chosen is None:
@@ -79,13 +79,16 @@ class USBReplayService:
             raise ValueError(f"Requested serial port {chosen!r} is not currently detected")
         if count < 1 or count > 10000:
             raise ValueError("count must be between 1 and 10000")
-        if raw_rows is None and (sample_start < 0 or sample_start + count > len(inference_service.X_test)):
+        if sample_indices is not None and (not sample_indices or len(sample_indices) > 100 or any(index < 0 or index >= len(inference_service.X_test) for index in sample_indices)):
+            raise ValueError(f"Requested sample indices must contain 1..100 test rows in range 0..{len(inference_service.X_test)-1}")
+        if raw_rows is None and sample_indices is None and (sample_start < 0 or sample_start + count > len(inference_service.X_test)):
             raise ValueError(f"Requested rows must fit in saved test split (0..{len(inference_service.X_test)-1})")
 
         if raw_rows is None:
             data = np.load(ROOT / "data/processed/processed_dataset.npz", allow_pickle=False)
-            X = data["X_test"][sample_start:sample_start + count].astype(np.float32, copy=False)
-            y = data["y_test_multi"][sample_start:sample_start + count].astype(np.int64, copy=False)
+            indices = np.asarray(sample_indices, dtype=np.int64) if sample_indices is not None else slice(sample_start, sample_start + count)
+            X = data["X_test"][indices].astype(np.float32, copy=False)
+            y = data["y_test_multi"][indices].astype(np.int64, copy=False)
         else:
             if not raw_rows:
                 raise ValueError("No TCP/UDP packets were observed in the authorized capture window")
@@ -125,7 +128,7 @@ class USBReplayService:
                 transfer_started = time.perf_counter()
 
                 for offset, row in enumerate(X):
-                    request_id = offset if raw_rows is not None else sample_start + offset
+                    request_id = offset if raw_rows is not None else int(sample_indices[offset]) if sample_indices is not None else sample_start + offset
                     values = ",".join(format(float(value), ".9g") for value in row)
                     command = f"INFER,{request_id},{values}\n".encode("ascii")
                     response = None
@@ -206,12 +209,14 @@ class USBReplayService:
             "mode": "authorized_live_packet_inference_on_esp32" if raw_rows is not None else "saved_test_replay_on_esp32",
             "wifi_used": False,
             "samples": int(len(X)),
-            "sample_start": int(sample_start) if raw_rows is None else None,
+            "sample_start": int(sample_start) if raw_rows is None and sample_indices is None else None,
+            "sample_indices": [int(index) for index in sample_indices] if sample_indices is not None else None,
             "accuracy": float(accuracy_score(y, y_pred)) if y is not None else None,
             "macro_f1": float(f1_score(y, y_pred, labels=labels, average="macro", zero_division=0)) if y is not None else None,
             "per_class": {name: {metric: float(report[name][metric]) for metric in ("precision", "recall", "f1-score", "support")} for name in class_names} if report else None,
             "confusion_matrix": confusion_matrix(y, y_pred, labels=labels).tolist() if y is not None else None,
             "predictions": [{"packet_index": i, "prediction": class_names[p], "class_index": int(p), "inference_us": int(device_us[i])} for i, p in enumerate(y_pred)] if raw_rows is not None else None,
+            "hardware_predictions": [class_names[int(prediction)] for prediction in y_pred] if raw_rows is None else None,
             "device_inference_us": {"mean": float(np.mean(device_latency_ms) * 1000), "median": float(np.median(device_latency_ms) * 1000), "p95": float(np.percentile(device_latency_ms, 95) * 1000)},
             "usb_startup_ms": float(serial_ready_ms),
             "usb_round_trip_ms": {"mean": float(np.mean(round_trip_ms)), "median": float(np.median(round_trip_ms)), "p95": float(np.percentile(round_trip_ms, 95)), "total": float(elapsed * 1000)},

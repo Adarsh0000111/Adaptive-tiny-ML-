@@ -97,9 +97,29 @@ export default function useBackendApi() {
     "Live IDS capture failed",
   );
 
-  const runUsbReplay = () => requestRun(
-    "/api/device/usb/replay", { count: 100, sample_start: 0 }, "ESP32 USB replay failed",
+  const runUsbReplay = ({ count = 100, sampleStart = 0 } = {}) => requestRun(
+    "/api/device/usb/replay", { count, sample_start: sampleStart }, "ESP32 USB replay failed",
   );
+
+  const runAttackScenario = async (className, samples = 12) => {
+    setError("");
+    try {
+      const response = await fetch(`${API_BASE}/api/experiments/attack-scenario`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ class_name: className, samples }),
+      });
+      const result = await response.json();
+      if (!response.ok) {
+        const detail = typeof result.detail === "string" ? result.detail : result.detail?.message;
+        throw new Error(detail || `${response.status} ${response.statusText}`);
+      }
+      await refresh();
+      return result;
+    } catch (fetchError) {
+      setError(fetchError.message || "Labeled scenario replay failed");
+      return null;
+    }
+  };
 
   const runSensorAblation = () => requestRun(
     "/api/experiments/sensor-ablation", { count: 100, sample_start: 0 }, "Sensor ablation failed", false,
@@ -134,5 +154,5 @@ export default function useBackendApi() {
     }
   };
 
-  return { status, health, models, usbDevice, usbResult, usbRunning, runUsbLiveCapture, runUsbReplay, runSensorAblation, ablationResult, networkedFederated, federatedSchedule, networkedStartPending, networkedStartMessage, startNetworkedFederated, error, refresh };
+  return { status, health, models, usbDevice, usbResult, usbRunning, runUsbLiveCapture, runUsbReplay, runAttackScenario, runSensorAblation, ablationResult, networkedFederated, federatedSchedule, networkedStartPending, networkedStartMessage, startNetworkedFederated, error, refresh };
 }

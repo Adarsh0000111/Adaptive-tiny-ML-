@@ -158,6 +158,12 @@ class USBReplayRequest(BaseModel):
     sample_start: int = Field(default=0, ge=0)
 
 
+class AttackScenarioRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    class_name: str = Field(min_length=1, max_length=64)
+    samples: int = Field(default=12, ge=1, le=25)
+
+
 class USBLiveCaptureRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     authorized: bool = False
@@ -309,6 +315,90 @@ async def inference(request: InferenceRequest):
     app.state.store.add_inference(result)
     await broadcast({"type": "inference", "data": result})
     return result
+
+
+@app.post("/api/experiments/attack-scenario")
+async def attack_scenario_replay(request: AttackScenarioRequest):
+    """Replay labeled held-out packet rows; this never generates network attack traffic."""
+    service = app.state.inference
+    try:
+        class_index = service.class_names.index(request.class_name)
+    except ValueError as exc:
+        raise HTTPException(422, f"Unknown class. Choose one of: {', '.join(service.class_names)}") from exc
+    matching = np.flatnonzero(service.y_test == class_index)
+    if not len(matching):
+        raise HTTPException(422, "No held-out test samples exist for this class")
+    sample_count = min(request.samples, len(matching))
+    chosen = matching[np.linspace(0, len(matching) - 1, num=sample_count, dtype=np.int64)]
+    previous_tier = app.state.sara.current_model
+    transitions: list[dict[str, Any]] = []
+    sample_results: list[dict[str, Any]] = []
+    correct_by_model = Counter()
+
+    for sample_index in chosen.tolist():
+        result = await inference(InferenceRequest(mode="saved_sample", model="auto", sample_index=int(sample_index)))
+        truth = result["true_label"]
+        predictions = result["model_diagnostics"]["model_predictions"]
+        selected = result["model"]
+        for tier, prediction in predictions.items():
+            correct_by_model[tier] += int(prediction == truth)
+        switched = selected != previous_tier
+        if switched:
+            transitions.append({"sample_index": int(sample_index), "from": previous_tier, "to": selected,
+                                "reason": result["adaptive"]["decision"]["reason"]})
+        sample_results.append({
+            "sample_index": int(sample_index), "true_label": truth,
+            "model_predictions": predictions, "selected_model": selected,
+            "selected_prediction": result["prediction"],
+            "selected_correct": result["prediction"] == truth,
+            "selected_confidence": result.get("confidence"),
+            "risk": result["adaptive"]["risk"]["score"],
+            "decision_reason": result["adaptive"]["decision"]["reason"],
+            "sensor_context": result["adaptive"]["decision"].get("sensor_context"),
+            "switched": switched,
+        })
+        previous_tier = selected
+
+    board_replay = None
+    board_error = None
+    accessible_port = next((port["port"] for port in app.state.usb_replay.status().get("ports", []) if port.get("accessible")), None)
+    if accessible_port:
+        try:
+            board_replay = await asyncio.to_thread(
+                app.state.usb_replay.replay,
+                accessible_port,
+                len(chosen),
+                0,
+                service,
+                sample_indices=chosen.tolist(),
+            )
+            if board_replay.get("device_telemetry") is not None:
+                app.state.usb_sensor_snapshot = board_replay["device_telemetry"]
+            board_predictions = board_replay.get("hardware_predictions", [])
+            for index, predicted in zip(chosen.tolist(), board_predictions):
+                row = next((sample for sample in sample_results if sample["sample_index"] == index), None)
+                if row is not None:
+                    row["esp32_prediction"] = predicted
+                    row["esp32_correct"] = row["esp32_prediction"] == row["true_label"]
+        except (ValueError, RuntimeError) as exc:
+            board_error = str(exc)
+
+    total = len(sample_results)
+    return {
+        "source": "saved labeled held-out test samples",
+        "live_attack_traffic_generated": False,
+        "class_name": request.class_name,
+        "samples": total,
+        "selected_model_accuracy": correct_by_model.get("sara_selected", sum(row["selected_correct"] for row in sample_results)) / total,
+        "model_accuracy": {tier: count / total for tier, count in correct_by_model.items()},
+        "model_switches": transitions,
+        "switch_count": len(transitions),
+        "esp32_replay": ({"port": board_replay["port"], "samples": board_replay["samples"], "accuracy": board_replay["accuracy"], "predictions": board_replay.get("hardware_predictions"), "note": "The OLED shows the ESP32 model's current prediction after each sample; that prediction can differ from the dataset's known class."} if board_replay else None),
+        "esp32_replay_error": board_error,
+        "results": sample_results,
+        "sensor_note": "Scenario replay does not alter physical sensors. Sensor context is the most recent real ESP32 USB telemetry, if available.",
+        "interpretation_note": "This small labeled replay demonstrates the decision path on known test rows; it does not generate attacks or prove performance on arbitrary live traffic.",
+    }
 
 
 @app.post("/api/internal/inference")

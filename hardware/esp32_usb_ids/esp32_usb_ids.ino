@@ -60,7 +60,7 @@ static uint32_t last_power_ms = 0, vibration_last_seen_ms = 0, movement_last_see
 static float previous_x = NAN, previous_y = NAN, previous_z = NAN, previous_power_w = NAN;
 static bool vibration_now = false, movement_now = false;
 static bool last_alert = false;
-static char last_prediction[32] = "Not run";
+static char last_prediction[32] = "Waiting";
 
 static void emitError(const char *reason) {
   Serial.print("ERROR,");
@@ -159,7 +159,9 @@ static void updateDisplay() {
   display.print("Energy:"); displayFloatOrNA(cumulative_energy_j, 2); display.println("J");
   display.print("Accel:"); displayFloatOrNA(accel_x_g, 1); display.print(","); displayFloatOrNA(accel_y_g, 1); display.print(","); displayFloatOrNA(accel_z_g, 1); display.println("g");
   display.print("IDS:"); display.println(last_prediction);
-  display.print("Alert:"); display.print(last_alert ? "ACTIVE" : "Normal");
+  // Keep physical sensor alerts separate from the IDS class prediction.
+  // Calling this state "Normal" was easy to confuse with an IDS prediction.
+  display.print("Sensor:"); display.print(last_alert ? "ALERT" : "OK");
   display.print(" WiFi:OFF");
   display.display();
 }

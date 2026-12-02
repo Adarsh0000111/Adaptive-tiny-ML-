@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
-  Activity, Bell, Check, ChevronRight, Cpu, Gauge, LayoutDashboard, Menu,
+  Activity, Bell, Check, ChevronRight, Cpu, FlaskConical, Gauge, LayoutDashboard, Menu,
   Moon, Network, Pause, Play, Radio, Server, ShieldAlert, ShieldCheck, Sparkles,
   Sun, Trash2, UserRound, X, Zap,
 } from "lucide-react";
@@ -10,11 +10,13 @@ import { events, measured, models, readLocal, writeLocal } from "./data";
 import useBackendApi from "./hooks/useBackendApi";
 import LiveIdsPage from "./pages/LiveIdsPage";
 import ModelTiersPage from "./pages/ModelTiersPage";
+import ExperimentLabPage from "./pages/ExperimentLabPage";
 import "./styles.css";
 
 const pages = [
   { id: "sara", label: "Live IDS", icon: ShieldCheck },
   { id: "models", label: "Model tiers", icon: Cpu },
+  { id: "lab", label: "Sensor & attack lab", icon: FlaskConical },
 ];
 const incidents = events.filter((event) => ["HIGH", "CRITICAL"].includes(event.severity));
 const notificationEvents = [...incidents].reverse();
@@ -149,6 +151,7 @@ function App() {
         <section className="page-content">
           {page === "sara" && <LiveIdsPage backend={backend} />}
           {page === "models" && <ModelTiersPage apiModels={backend.models} />}
+          {page === "lab" && <ExperimentLabPage backend={backend} />}
         </section>
       </main>
 
