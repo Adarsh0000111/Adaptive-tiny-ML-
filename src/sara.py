@@ -7,6 +7,7 @@ treated as evidence that an attack is occurring.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from collections import Counter
 import math
 from datetime import datetime, timezone
 import os
@@ -140,7 +141,7 @@ class SARAEngine:
         }
         return result
 
-    def select(self, risk: float, resource_stress: float, *, remote_available: bool = False, energy_pct: float | None = None, sensor_snapshot: dict[str, Any] | None = None, sensor_reference_time: float | None = None, network_context: dict[str, Any] | None = None, confidence: float | None = None) -> dict[str, Any]:
+    def select(self, risk: float, resource_stress: float, *, remote_available: bool = False, energy_pct: float | None = None, sensor_snapshot: dict[str, Any] | None = None, sensor_reference_time: float | None = None, network_context: dict[str, Any] | None = None, confidence: float | None = None, tier_predictions: dict[str, str] | None = None, tier_confidences: dict[str, float | None] | None = None) -> dict[str, Any]:
         risk = CrossLayerRiskEngine._unit(risk, "risk")
         stress = CrossLayerRiskEngine._unit(resource_stress, "resource_stress")
         recall_floor = 0.95 if risk >= 0.70 else 0.90 if risk >= 0.35 else 0.0
@@ -195,6 +196,65 @@ class SARAEngine:
                     chosen = self.current_model
                     recall = float(current.get("macro_recall", 0.0))
 
+        # A global macro-recall floor can hide a tier that is much stronger on
+        # the specific class the models are seeing (for example, Scanning on
+        # the 1D CNN). Escalate only with elevated risk, a 2-of-3 class vote,
+        # and a meaningful class-specific validation-recall advantage.
+        class_specific_escalation = None
+        if risk >= 0.20 and tier_predictions and chosen in self.ORDER:
+            voted_class, vote_count = Counter(tier_predictions.values()).most_common(1)[0]
+            if vote_count >= 2:
+                profiles = self.profiles
+                high_class_recall = float(profiles.get("heavy", {}).get("per_class_recall", {}).get(voted_class, 0.0))
+                selected_class_recall = float(profiles.get(chosen, {}).get("per_class_recall", {}).get(voted_class, 0.0))
+                if high_class_recall >= 0.95 and high_class_recall - selected_class_recall >= 0.05:
+                    prior_choice = chosen
+                    chosen = "heavy"
+                    recall = float(profiles.get("heavy", {}).get("macro_recall", recall))
+                    fallback_action = chosen
+                    class_specific_escalation = {
+                        "class": voted_class,
+                        "votes": vote_count,
+                        "validation_recall": high_class_recall,
+                        "previous_tier_validation_recall": selected_class_recall,
+                        "previous_tier": prior_choice,
+                    }
+                    reason = (f"Selected High / 1D CNN for {voted_class}: {vote_count} of 3 models agreed, "
+                              f"and its validation recall for that class is {high_class_recall:.3f} "
+                              f"versus {selected_class_recall:.3f} for {prior_choice} under elevated risk.")
+
+        # A strong, sample-specific CNN confidence lead can also resolve a
+        # medium/CNN disagreement. Keep this gated by elevated IDS risk and
+        # validation recall for the CNN's proposed class, since raw model
+        # confidence alone is not a calibrated cross-model probability.
+        if risk >= 0.20 and chosen != "heavy" and tier_predictions and tier_confidences:
+            medium_class = tier_predictions.get("medium")
+            high_class = tier_predictions.get("heavy")
+            medium_confidence = tier_confidences.get("medium")
+            high_confidence = tier_confidences.get("heavy")
+            if (medium_class and high_class and medium_class != high_class
+                    and medium_confidence is not None and high_confidence is not None
+                    and high_confidence >= 0.50 and high_confidence - medium_confidence >= 0.10):
+                high_class_recall = float(self.profiles.get("heavy", {}).get("per_class_recall", {}).get(high_class, 0.0))
+                medium_class_recall = float(self.profiles.get("medium", {}).get("per_class_recall", {}).get(high_class, 0.0))
+                if high_class_recall >= 0.80 and high_class_recall >= medium_class_recall - 0.10:
+                    prior_choice = chosen
+                    chosen = "heavy"
+                    recall = float(self.profiles.get("heavy", {}).get("macro_recall", recall))
+                    fallback_action = chosen
+                    class_specific_escalation = {
+                        "trigger": "high-confidence medium/CNN disagreement",
+                        "class": high_class,
+                        "high_confidence": round(float(high_confidence), 4),
+                        "medium_confidence": round(float(medium_confidence), 4),
+                        "validation_class_recall": high_class_recall,
+                        "medium_validation_class_recall": medium_class_recall,
+                        "previous_tier": prior_choice,
+                    }
+                    reason = (f"Escalated to High / 1D CNN: Medium and High disagreed, High confidence "
+                              f"led by {high_confidence - medium_confidence:.3f}, and High validation recall "
+                              f"for {high_class} is {high_class_recall:.3f}.")
+
         previous = self.current_model
         if chosen in self.ORDER:
             self.current_model = chosen
@@ -233,6 +293,7 @@ class SARAEngine:
             "network_context": network_context or {"source": "not_supplied"},
             "network_load_vs_edge_capacity": round(network_load, 4),
             "prediction_confidence": confidence,
+            "class_specific_escalation": class_specific_escalation,
             "influence_summary": {
                 "network_and_model_evidence_select_tier": True,
                 "host_resources_scale_cost": round(stress, 4),

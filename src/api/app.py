@@ -184,7 +184,7 @@ def live_threat_summary(predictions: list[dict[str, Any]]) -> dict[str, Any]:
 def startup() -> None:
     app.state.inference = InferenceService()
     app.state.risk_engine = CrossLayerRiskEngine()
-    app.state.sara = SARAEngine({key: {"macro_recall": value["metrics"]["macro_recall"], "estimated_energy_uj": value["energy"]["value_uj"] or 1e9} for key, value in app.state.inference.profiles.items()},
+    app.state.sara = SARAEngine({key: {"macro_recall": value["metrics"]["macro_recall"], "estimated_energy_uj": value["energy"]["value_uj"] or 1e9, "per_class_recall": value["per_class_recall"]} for key, value in app.state.inference.profiles.items()},
                                 min_esp32_supply_v=float(os.getenv("ADAPTIVEML_ESP32_MIN_SUPPLY_V", "3.0")),
                                 max_esp32_current_a=float(os.getenv("ADAPTIVEML_ESP32_MAX_CURRENT_A", "0.9")))
     app.state.store = EventStore(Path(os.getenv("ADAPTIVEML_DB", str(ROOT / "data/runtime/adaptiveml.sqlite3"))))
@@ -258,9 +258,14 @@ async def inference(request: InferenceRequest):
     initial = _predict("lightweight", row, source, sample_index)
     diagnostics_started = time.perf_counter()
     model_predictions = {"lightweight": initial["prediction"]}
+    model_confidences = {"lightweight": initial.get("confidence")}
     for tier, model in service.models.items():
         if tier != "lightweight":
-            model_predictions[tier] = service.class_names[int(model.predict(row.reshape(1, -1))[0])]
+            shaped = row.reshape(1, -1)
+            class_index = int(model.predict(shaped)[0])
+            model_predictions[tier] = service.class_names[class_index]
+            probabilities = model.predict_proba(shaped)[0] if hasattr(model, "predict_proba") else None
+            model_confidences[tier] = float(np.max(probabilities)) if probabilities is not None else None
     vote_counts = {name: list(model_predictions.values()).count(name) for name in set(model_predictions.values())}
     vote_share = max(vote_counts.values()) / len(model_predictions)
     disagreement = (1.0 - vote_share) / (1.0 - 1.0 / len(model_predictions))
@@ -275,7 +280,8 @@ async def inference(request: InferenceRequest):
     risk["network_evidence_source"] = network_evidence_source
     decision = app.state.sara.select(risk["score"], resource_stress, remote_available=app.state.offloader.available, energy_pct=request.energy_pct,
                                      sensor_snapshot=app.state.usb_sensor_snapshot, network_context={"source": "packet feature model", "packet_features_used": len(service.feature_names)},
-                                     confidence=initial.get("confidence"))
+                                     confidence=initial.get("confidence"), tier_predictions=model_predictions,
+                                     tier_confidences=model_confidences)
     selected_tier = request.model if request.model != "auto" else decision["action"]
     if selected_tier != "remote":
         decision["execution_target"] = "local_host"
@@ -310,7 +316,8 @@ async def inference(request: InferenceRequest):
         "resources": resources,
         "requested_model": request.model,
         "model_selection_source": "user_override" if request.model != "auto" else "SARA",
-        "model_diagnostics": {"prediction_confidence": initial["confidence"], "normalized_entropy": uncertainty, "model_predictions": model_predictions, "disagreement_score": round(disagreement, 4), "measurement_latency_ms": diagnostics_latency_ms},
+        "model_diagnostics": {"prediction_confidence": initial["confidence"], "normalized_entropy": uncertainty, "model_predictions": model_predictions,
+                              "model_confidences": model_confidences, "disagreement_score": round(disagreement, 4), "measurement_latency_ms": diagnostics_latency_ms},
     })
     app.state.store.add_inference(result)
     await broadcast({"type": "inference", "data": result})
@@ -352,8 +359,10 @@ async def attack_scenario_replay(request: AttackScenarioRequest):
             "selected_prediction": result["prediction"],
             "selected_correct": result["prediction"] == truth,
             "selected_confidence": result.get("confidence"),
+            "tier_confidences": result["model_diagnostics"].get("model_confidences"),
             "risk": result["adaptive"]["risk"]["score"],
             "decision_reason": result["adaptive"]["decision"]["reason"],
+            "high_tier_escalation": result["adaptive"]["decision"].get("class_specific_escalation"),
             "sensor_context": result["adaptive"]["decision"].get("sensor_context"),
             "switched": switched,
         })
@@ -517,26 +526,14 @@ async def usb_device_live_capture(request: USBLiveCaptureRequest):
                 }
                 decision = app.state.sara.select(risk["score"], packet_resources["resource_stress"], remote_available=app.state.offloader.available,
                                                  sensor_snapshot=sensor_snapshot, network_context=network_context,
-                                                 confidence=low_prediction.get("confidence"))
+                                                 confidence=low_prediction.get("confidence"), tier_predictions=model_predictions,
+                                                 tier_confidences={name: item.get("confidence") for name, item in per_tier.items()})
                 app.state.last_live_security_context = {
                     "source": "authorized_live_packet_capture", "timestamp": time.time(),
                     "risk": risk["score"], "confidence": low_prediction.get("confidence"),
                     "model_uncertainty": uncertainty, "model_disagreement": disagreement,
                     "network_context": network_context,
                 }
-                # Escalate only when all three tiers disagree and the high tier
-                # is more confident than medium on this specific packet.
-                if (disagreement >= 0.99 and per_tier["heavy"].get("confidence") is not None
-                        and per_tier["medium"].get("confidence") is not None
-                        and per_tier["heavy"]["confidence"] > per_tier["medium"]["confidence"]):
-                    decision["previous_action"] = app.state.sara.current_model
-                    decision["action"] = "heavy"
-                    decision["changed"] = decision["previous_action"] != "heavy"
-                    decision["reason"] += " Complete model disagreement; high tier was more confident than medium."
-                    heavy_recall = float(app.state.sara.profiles["heavy"].get("macro_recall", 0.0))
-                    decision["validation_macro_recall"] = round(heavy_recall, 4)
-                    decision["security_coverage_degraded"] = heavy_recall < decision["required_macro_recall"]
-                    app.state.sara.current_model = "heavy"
                 remote_result = None
                 if decision["action"] == "remote":
                     try:
@@ -965,7 +962,7 @@ async def sensor_ablation(request: USBReplayRequest):
                                      sensor_snapshot=snapshot,
                                      sensor_reference_time=float(snapshot["timestamp"]) if snapshot and snapshot.get("timestamp") else None,
                                      network_context={"source": "saved labeled packet features", "packet_index": i},
-                                     confidence=low.get("confidence"))
+                                     confidence=low.get("confidence"), tier_predictions=preds)
             tier = decision["action"] if decision["action"] in tiers else (decision.get("fallback_action") or "heavy")
             location = decision["execution_target"] if use_sensors else ("esp32_usb" if tier == "lightweight" else "local_host")
             selected.append(int(hardware_predictions[i]) if location == "esp32_usb" and i < len(hardware_predictions) else matrix[tier][i])
