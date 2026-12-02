@@ -51,11 +51,11 @@ class USBReplayService:
             "last_run": self._last_run,
         }
 
-    def replay(self, port: str | None, count: int, sample_start: int, inference_service, *, include_latency_samples: bool = False, sample_indices: list[int] | None = None) -> dict[str, Any]:
+    def replay(self, port: str | None, count: int, sample_start: int, inference_service, *, include_latency_samples: bool = False, sample_indices: list[int] | None = None, display_statuses: list[dict[str, str]] | None = None) -> dict[str, Any]:
         if not self._lock.acquire(blocking=False):
             raise RuntimeError("A USB inference/replay session is already running")
         try:
-            return self._replay_locked(port, count, sample_start, inference_service, include_latency_samples, sample_indices=sample_indices)
+            return self._replay_locked(port, count, sample_start, inference_service, include_latency_samples, sample_indices=sample_indices, display_statuses=display_statuses)
         finally:
             self._lock.release()
 
@@ -70,7 +70,7 @@ class USBReplayService:
     def live_session(self, port: str | None, inference_service):
         return USBLiveSession(self, port, inference_service)
 
-    def _replay_locked(self, port: str | None, count: int, sample_start: int, inference_service, include_latency_samples: bool, raw_rows: list[dict] | None = None, sample_indices: list[int] | None = None) -> dict[str, Any]:
+    def _replay_locked(self, port: str | None, count: int, sample_start: int, inference_service, include_latency_samples: bool, raw_rows: list[dict] | None = None, sample_indices: list[int] | None = None, display_statuses: list[dict[str, str]] | None = None) -> dict[str, Any]:
         ports = enumerate_ports()
         chosen = port or next((p["port"] for p in ports if p["likely_usb_serial_adapter"]), None)
         if chosen is None:
@@ -81,6 +81,8 @@ class USBReplayService:
             raise ValueError("count must be between 1 and 10000")
         if sample_indices is not None and (not sample_indices or len(sample_indices) > 100 or any(index < 0 or index >= len(inference_service.X_test) for index in sample_indices)):
             raise ValueError(f"Requested sample indices must contain 1..100 test rows in range 0..{len(inference_service.X_test)-1}")
+        if display_statuses is not None and len(display_statuses) != count:
+            raise ValueError("Display status must be provided for each board replay sample")
         if raw_rows is None and sample_indices is None and (sample_start < 0 or sample_start + count > len(inference_service.X_test)):
             raise ValueError(f"Requested rows must fit in saved test split (0..{len(inference_service.X_test)-1})")
 
@@ -120,6 +122,9 @@ class USBReplayService:
                     raise RuntimeError("No SARA USB firmware READY response. Flash hardware/esp32_usb_ids/esp32_usb_ids.ino first; current Wi-Fi/sensor sketch is not this firmware.")
                 if handshake != expected_prefix and not handshake.startswith(expected_prefix + ","):
                     raise RuntimeError(f"Unexpected ESP32 firmware contract: {handshake!r}; expected prefix {expected_prefix!r}")
+                display_capable = "display=1" in handshake.split(",")
+                if display_statuses is not None and not display_capable:
+                    raise RuntimeError("ESP32 firmware does not support SARA OLED model status yet; upload the updated USB IDS firmware")
                 sensor_capabilities = {
                     key: value == "1"
                     for key, value in (item.split("=", 1) for item in handshake.split(",")[4:] if "=" in item)
@@ -190,6 +195,25 @@ class USBReplayService:
                         "quality": "reported", "sensor_presence_quality": "complete" if all(sensor_capabilities.get(key, False) for key in ("ina219", "dht22", "mpu6500", "oled")) else "partial",
                     }
                     sensor_samples.append(latest_sensors)
+                    if display_statuses is not None:
+                        status = display_statuses[offset]
+                        model = status.get("model", "")
+                        prediction = status.get("prediction", "")
+                        if model not in {"Low (Tree)", "Medium (RF)", "High (1D CNN)"} or prediction not in class_names:
+                            raise ValueError("OLED status contains an unknown model tier or prediction class")
+                        serial_port.write(f"DISPLAY,{model},{prediction}\n".encode("ascii"))
+                        serial_port.flush()
+                        display_deadline = time.monotonic() + 1.5
+                        display_confirmed = False
+                        while time.monotonic() < display_deadline:
+                            display_line = serial_port.readline(192).decode("ascii", errors="replace").strip()
+                            if display_line == "DISPLAY_OK":
+                                display_confirmed = True
+                                break
+                            if display_line.startswith("ERROR,"):
+                                raise RuntimeError(f"ESP32 rejected OLED status update: {display_line}")
+                        if not display_confirmed:
+                            raise RuntimeError("Timed out waiting for ESP32 OLED status acknowledgement")
 
         except SerialException as exc:
             raise RuntimeError(f"Cannot use {chosen}: {exc}. Check serial permissions and close other serial monitors.") from exc
@@ -211,6 +235,7 @@ class USBReplayService:
             "samples": int(len(X)),
             "sample_start": int(sample_start) if raw_rows is None and sample_indices is None else None,
             "sample_indices": [int(index) for index in sample_indices] if sample_indices is not None else None,
+            "oled_display_updates": len(display_statuses) if display_statuses is not None else 0,
             "accuracy": float(accuracy_score(y, y_pred)) if y is not None else None,
             "macro_f1": float(f1_score(y, y_pred, labels=labels, average="macro", zero_division=0)) if y is not None else None,
             "per_class": {name: {metric: float(report[name][metric]) for metric in ("precision", "recall", "f1-score", "support")} for name in class_names} if report else None,
@@ -248,6 +273,7 @@ class USBLiveSession:
         self.latest_sensors = None
         self.firmware = None
         self.sensor_capabilities = {}
+        self.display_capable = False
 
     def _sensor_snapshot(self, parts: list[str], *, uptime_index: int = 1, fields_index: int = 2):
         try:
@@ -304,6 +330,7 @@ class USBLiveSession:
                 raise RuntimeError(f"Unexpected ESP32 firmware contract: {self.firmware!r}")
             self.sensor_capabilities = {key: value == "1" for key, value in
                 (item.split("=", 1) for item in self.firmware.split(",")[4:] if "=" in item)}
+            self.display_capable = self.sensor_capabilities.get("display", False)
             return self
         except Exception:
             if self.serial is not None:
@@ -355,6 +382,28 @@ class USBLiveSession:
             self.refresh_sensor_snapshot()
             return {"class_index": index, "prediction": names[index], "inference_us": inference, "round_trip_ms": elapsed_ms}
         raise RuntimeError(f"Timed out waiting for ESP32 response to live packet {request_id}")
+
+    def set_display_state(self, model: str, prediction: str) -> bool:
+        if not self.display_capable or self.serial is None:
+            return False
+        if model not in {"Low (Tree)", "Medium (RF)", "High (1D CNN)"} or prediction not in self.inference_service.class_names:
+            raise ValueError("OLED status contains an unknown model tier or prediction class")
+        self.serial.write(f"DISPLAY,{model},{prediction}\n".encode("ascii"))
+        self.serial.flush()
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            raw = self.serial.readline(192)
+            if not raw:
+                continue
+            message = raw.decode("ascii", errors="replace").strip()
+            if message == "DISPLAY_OK":
+                return True
+            if message.startswith("ERROR,"):
+                raise RuntimeError(f"ESP32 rejected OLED status update: {message}")
+            parts = message.split(",")
+            if len(parts) == 14 and parts[0] == "SENSOR":
+                self._sensor_snapshot(parts)
+        raise RuntimeError("Timed out waiting for ESP32 OLED status acknowledgement")
 
     def summary(self) -> dict[str, Any]:
         return {

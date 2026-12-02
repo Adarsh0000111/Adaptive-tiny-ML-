@@ -61,6 +61,7 @@ static float previous_x = NAN, previous_y = NAN, previous_z = NAN, previous_powe
 static bool vibration_now = false, movement_now = false;
 static bool last_alert = false;
 static char last_prediction[32] = "Waiting";
+static char last_model[18] = "Low (Tree)";
 
 static void emitError(const char *reason) {
   Serial.print("ERROR,");
@@ -159,10 +160,7 @@ static void updateDisplay() {
   display.print("Energy:"); displayFloatOrNA(cumulative_energy_j, 2); display.println("J");
   display.print("Accel:"); displayFloatOrNA(accel_x_g, 1); display.print(","); displayFloatOrNA(accel_y_g, 1); display.print(","); displayFloatOrNA(accel_z_g, 1); display.println("g");
   display.print("IDS:"); display.println(last_prediction);
-  // Keep physical sensor alerts separate from the IDS class prediction.
-  // Calling this state "Normal" was easy to confuse with an IDS prediction.
-  display.print("Sensor:"); display.print(last_alert ? "ALERT" : "OK");
-  display.print(" WiFi:OFF");
+  display.print("Model:"); display.print(last_model);
   display.display();
 }
 
@@ -188,9 +186,37 @@ static void emitSensorSnapshot() {
 }
 
 static void processLine(char *line) {
-  // Protocol: INFER,<request_id>,<18 already-preprocessed float values>
+  // Protocols: INFER,<request_id>,<18 preprocessed features> and
+  // DISPLAY,<Low|Medium|High>,<IDS class> for laptop-selected tier feedback.
   char *save = nullptr;
   char *token = strtok_r(line, ",", &save);
+  if (token && strcmp(token, "DISPLAY") == 0) {
+    char *model = strtok_r(nullptr, ",", &save);
+    char *prediction = strtok_r(nullptr, ",", &save);
+    if (!model || !prediction || strtok_r(nullptr, ",", &save) != nullptr) {
+      emitError("DISPLAY_FIELDS");
+      return;
+    }
+    if (strcmp(model, "Low (Tree)") != 0 && strcmp(model, "Medium (RF)") != 0 && strcmp(model, "High (1D CNN)") != 0) {
+      emitError("DISPLAY_MODEL");
+      return;
+    }
+    bool known_class = false;
+    for (size_t i = 0; i < TINYML_NUM_CLASSES; ++i) {
+      if (strcmp(prediction, TINYML_CLASS_NAMES[i]) == 0) known_class = true;
+    }
+    if (!known_class) {
+      emitError("DISPLAY_CLASS");
+      return;
+    }
+    strncpy(last_model, model, sizeof(last_model) - 1);
+    last_model[sizeof(last_model) - 1] = '\0';
+    strncpy(last_prediction, prediction, sizeof(last_prediction) - 1);
+    last_prediction[sizeof(last_prediction) - 1] = '\0';
+    updateDisplay();
+    Serial.println("DISPLAY_OK");
+    return;
+  }
   if (!token || strcmp(token, "INFER") != 0) {
     emitError("BAD_COMMAND");
     return;
@@ -220,6 +246,8 @@ static void processLine(char *line) {
   if (class_index < 0 || class_index >= TINYML_NUM_CLASSES) { emitError("CLASS_INDEX"); return; }
   strncpy(last_prediction, TINYML_CLASS_NAMES[class_index], sizeof(last_prediction) - 1);
   last_prediction[sizeof(last_prediction) - 1] = '\0';
+  strncpy(last_model, "Low (Tree)", sizeof(last_model) - 1);
+  last_model[sizeof(last_model) - 1] = '\0';
 
   Serial.print("RESULT,"); Serial.print(request_id); Serial.print(',');
   Serial.print(class_index); Serial.print(','); Serial.print(last_prediction); Serial.print(',');
@@ -263,7 +291,8 @@ void setup() {
   Serial.print(",ina219="); Serial.print(ina_ready ? 1 : 0);
   Serial.print(",dht22="); Serial.print(isfinite(temperature_c) && isfinite(humidity_pct) ? 1 : 0);
   Serial.print(",mpu6500="); Serial.print(mpu_ready ? 1 : 0);
-  Serial.print(",oled="); Serial.println(oled_ready ? 1 : 0);
+  Serial.print(",oled="); Serial.print(oled_ready ? 1 : 0);
+  Serial.println(",display=1");
 }
 
 void loop() {

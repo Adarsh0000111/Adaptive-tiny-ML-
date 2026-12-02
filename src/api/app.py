@@ -371,6 +371,10 @@ async def attack_scenario_replay(request: AttackScenarioRequest):
                 0,
                 service,
                 sample_indices=chosen.tolist(),
+                display_statuses=[{
+                    "model": {"lightweight": "Low (Tree)", "medium": "Medium (RF)", "heavy": "High (1D CNN)"}.get(row["selected_model"], "High (1D CNN)"),
+                    "prediction": row["selected_prediction"],
+                } for row in sample_results],
             )
             if board_replay.get("device_telemetry") is not None:
                 app.state.usb_sensor_snapshot = board_replay["device_telemetry"]
@@ -378,8 +382,8 @@ async def attack_scenario_replay(request: AttackScenarioRequest):
             for index, predicted in zip(chosen.tolist(), board_predictions):
                 row = next((sample for sample in sample_results if sample["sample_index"] == index), None)
                 if row is not None:
-                    row["esp32_prediction"] = predicted
-                    row["esp32_correct"] = row["esp32_prediction"] == row["true_label"]
+                    row["esp32_low_prediction"] = predicted
+                    row["esp32_low_correct"] = predicted == row["true_label"]
         except (ValueError, RuntimeError) as exc:
             board_error = str(exc)
 
@@ -393,7 +397,7 @@ async def attack_scenario_replay(request: AttackScenarioRequest):
         "model_accuracy": {tier: count / total for tier, count in correct_by_model.items()},
         "model_switches": transitions,
         "switch_count": len(transitions),
-        "esp32_replay": ({"port": board_replay["port"], "samples": board_replay["samples"], "accuracy": board_replay["accuracy"], "predictions": board_replay.get("hardware_predictions"), "note": "The OLED shows the ESP32 model's current prediction after each sample; that prediction can differ from the dataset's known class."} if board_replay else None),
+        "esp32_replay": ({"port": board_replay["port"], "samples": board_replay["samples"], "accuracy": board_replay["accuracy"], "predictions": board_replay.get("hardware_predictions"), "oled_display_updates": board_replay["oled_display_updates"], "note": "The OLED shows SARA's selected model tier and that model's prediction after each sample. The ESP32 low-tier prediction is also reported separately."} if board_replay else None),
         "esp32_replay_error": board_error,
         "results": sample_results,
         "sensor_note": "Scenario replay does not alter physical sensors. Sensor context is the most recent real ESP32 USB telemetry, if available.",
@@ -554,6 +558,9 @@ async def usb_device_live_capture(request: USBLiveCaptureRequest):
                                 or (tier == "lightweight" and decision.get("execution_target") == "local_host"))
                 device_result = device.infer(feature_row) if tier == "lightweight" and not edge_blocked else None
                 prediction_label = remote_result["prediction"] if remote_result else device_result["prediction"] if device_result else prediction["prediction"]
+                if device.display_capable:
+                    display_tier = {"lightweight": "Low (Tree)", "medium": "Medium (RF)", "heavy": "High (1D CNN)"}.get(tier, "High (1D CNN)")
+                    device.set_display_state(display_tier, prediction_label)
                 decision["execution_target"] = "trusted_remote" if remote_result else "esp32_usb" if device_result else "local_host"
                 if edge_blocked:
                     decision["execution_reason"] = decision.get("execution_reason") or "Qualified INA219 supply voltage is below the configured 3.0 V ESP32 execution floor; the selected tier ran on the laptop."
