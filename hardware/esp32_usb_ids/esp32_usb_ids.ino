@@ -60,8 +60,16 @@ static uint32_t last_power_ms = 0, vibration_last_seen_ms = 0, movement_last_see
 static float previous_x = NAN, previous_y = NAN, previous_z = NAN, previous_power_w = NAN;
 static bool vibration_now = false, movement_now = false;
 static bool last_alert = false;
+static bool previous_alert_state = false;
 static char last_prediction[32] = "Waiting";
 static char last_model[18] = "Low (Tree)";
+static char last_cued_model[18] = "";
+static uint16_t buzzer_pattern_hz[9];
+static uint16_t buzzer_pattern_ms[9];
+static uint8_t buzzer_pattern_length = 0;
+static uint8_t buzzer_pattern_index = 0;
+static uint32_t buzzer_step_deadline = 0;
+static bool buzzer_pattern_active = false;
 
 static void emitError(const char *reason) {
   Serial.print("ERROR,");
@@ -78,9 +86,45 @@ static void displayFloatOrNA(float value, uint8_t decimals) {
   else display.print("NA");
 }
 
-static void setBuzzer(bool enabled) {
-  if (enabled) ledcWriteTone(BUZZER_PIN, 1600);
-  else ledcWriteTone(BUZZER_PIN, 0);
+static void playBuzzerPattern(const uint16_t *frequencies, const uint16_t *durations_ms, uint8_t count) {
+  if (count == 0 || count > 9) return;
+  for (uint8_t i = 0; i < count; ++i) {
+    buzzer_pattern_hz[i] = frequencies[i];
+    buzzer_pattern_ms[i] = durations_ms[i];
+  }
+  buzzer_pattern_length = count;
+  buzzer_pattern_index = 0;
+  buzzer_pattern_active = true;
+  ledcWriteTone(BUZZER_PIN, buzzer_pattern_hz[0]);
+  buzzer_step_deadline = millis() + buzzer_pattern_ms[0];
+}
+
+static void updateBuzzer(uint32_t now) {
+  if (!buzzer_pattern_active || static_cast<int32_t>(now - buzzer_step_deadline) < 0) return;
+  ++buzzer_pattern_index;
+  if (buzzer_pattern_index >= buzzer_pattern_length) {
+    buzzer_pattern_active = false;
+    ledcWriteTone(BUZZER_PIN, 0);
+    return;
+  }
+  ledcWriteTone(BUZZER_PIN, buzzer_pattern_hz[buzzer_pattern_index]);
+  buzzer_step_deadline = now + buzzer_pattern_ms[buzzer_pattern_index];
+}
+
+static void playTierCue(const char *model) {
+  static const uint16_t low_hz[] = {1100};
+  static const uint16_t low_ms[] = {110};
+  static const uint16_t medium_hz[] = {850, 0, 1400};
+  static const uint16_t medium_ms[] = {130, 55, 150};
+  static const uint16_t high_hz[] = {700, 0, 1450, 0, 700, 0, 1450, 0, 700};
+  static const uint16_t high_ms[] = {130, 45, 130, 45, 130, 45, 130, 45, 160};
+  static const uint16_t alert_hz[] = {2100};
+  static const uint16_t alert_ms[] = {100};
+
+  if (strcmp(model, "Low (Tree)") == 0) playBuzzerPattern(low_hz, low_ms, 1);
+  else if (strcmp(model, "Medium (RF)") == 0) playBuzzerPattern(medium_hz, medium_ms, 3);
+  else if (strcmp(model, "High (1D CNN)") == 0) playBuzzerPattern(high_hz, high_ms, 9);
+  else playBuzzerPattern(alert_hz, alert_ms, 1);
 }
 
 static void calibrateVibrationSensor() {
@@ -143,7 +187,12 @@ static void readSensors(uint32_t now) {
   }
 
   last_alert = vibration_now || (isfinite(temperature_c) && temperature_c >= TEMPERATURE_ALERT_C);
-  setBuzzer(last_alert);
+  if (last_alert && !previous_alert_state) {
+    static const uint16_t alert_hz[] = {2100};
+    static const uint16_t alert_ms[] = {100};
+    playBuzzerPattern(alert_hz, alert_ms, 1);
+  }
+  previous_alert_state = last_alert;
 }
 
 static void updateDisplay() {
@@ -213,6 +262,11 @@ static void processLine(char *line) {
     last_model[sizeof(last_model) - 1] = '\0';
     strncpy(last_prediction, prediction, sizeof(last_prediction) - 1);
     last_prediction[sizeof(last_prediction) - 1] = '\0';
+    if (strcmp(last_cued_model, model) != 0) {
+      playTierCue(model);
+      strncpy(last_cued_model, model, sizeof(last_cued_model) - 1);
+      last_cued_model[sizeof(last_cued_model) - 1] = '\0';
+    }
     updateDisplay();
     Serial.println("DISPLAY_OK");
     return;
@@ -263,7 +317,6 @@ void setup() {
 
   pinMode(VIBRATION_PIN, INPUT);
   pinMode(BUZZER_PIN, OUTPUT);
-  setBuzzer(false);
   Wire.begin(SDA_PIN, SCL_PIN);
   Wire.setClock(100000);
 
@@ -321,5 +374,6 @@ void loop() {
       emitError("LINE_TOO_LONG");
     }
   }
+  updateBuzzer(now);
   delay(5);
 }
